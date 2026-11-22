@@ -22,54 +22,97 @@ API_URL = "https://api.buffer.com"
 SIZE = 1080
 
 
-def _font(size, bold=True):
-    """Load a real Devanagari font and enable Indic shaping (matras/ligatures)."""
+def _load_font(size, script="latin", bold=True):
+    """Load a font for the requested script; Hindi and Latin use separate fonts."""
     from pathlib import Path
     import subprocess
 
-    candidates = [
-        "/usr/share/fonts/truetype/noto/NotoSansDevanagari-Bold.ttf" if bold else
-        "/usr/share/fonts/truetype/noto/NotoSansDevanagari-Regular.ttf",
-        "/usr/share/fonts/truetype/noto/NotoSansDevanagariUI-Bold.ttf" if bold else
-        "/usr/share/fonts/truetype/noto/NotoSansDevanagariUI-Regular.ttf",
-    ]
-    candidates.extend(str(p) for p in Path("/usr/share/fonts").glob("**/*Devanagari*"))
+    if script == "devanagari":
+        family = "Noto Sans Devanagari"
+        candidates = ["/usr/share/fonts/truetype/noto/NotoSansDevanagari-Bold.ttf" if bold else
+                      "/usr/share/fonts/truetype/noto/NotoSansDevanagari-Regular.ttf"]
+        candidates.extend(str(p) for p in Path("/usr/share/fonts").glob("**/*Devanagari*"))
+    else:
+        family = "Noto Sans"
+        candidates = ["/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf" if bold else
+                      "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+                      "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf" if bold else
+                      "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"]
     try:
         matched = subprocess.run(
-            ["fc-match", "-f", "%{file}", "Noto Sans Devanagari:style=" + ("Bold" if bold else "Regular")],
+            ["fc-match", "-f", "%{file}", f"{family}:style={'Bold' if bold else 'Regular'}"],
             capture_output=True, text=True, timeout=5, check=False
         ).stdout.strip()
         if matched:
             candidates.insert(0, matched)
     except Exception:
         pass
-
     for path in dict.fromkeys(candidates):
         if path and os.path.isfile(path):
             try:
-                # RAQM/HarfBuzz is needed to shape Hindi conjuncts and vowel marks correctly.
                 return ImageFont.truetype(path, size=size, layout_engine=ImageFont.Layout.RAQM)
             except Exception:
                 try:
                     return ImageFont.truetype(path, size=size)
                 except Exception:
                     continue
-    raise RuntimeError("Noto Sans Devanagari font unavailable; refusing to create unreadable square glyphs.")
+    raise RuntimeError(f"Required {family} font is unavailable; refusing to render missing-glyph boxes.")
 
 
-def _text_bbox(draw, xy, text, font, **kwargs):
-    try:
-        return draw.textbbox(xy, text, font=font, language="hi", **kwargs)
-    except TypeError:
-        return draw.textbbox(xy, text, font=font, **kwargs)
+def _is_devanagari(char):
+    code = ord(char)
+    return (0x0900 <= code <= 0x097F) or (0xA8E0 <= code <= 0xA8FF) or (0x1CD0 <= code <= 0x1CFF)
 
 
-def _draw_hindi(draw, xy, text, font, **kwargs):
-    try:
-        draw.text(xy, text, font=font, language="hi", **kwargs)
-    except TypeError:
-        draw.text(xy, text, font=font, **kwargs)
+def _script_runs(text):
+    runs, active_script, active_text = [], None, ""
+    for char in text:
+        script = "devanagari" if _is_devanagari(char) else "latin"
+        if script == active_script:
+            active_text += char
+        else:
+            if active_text:
+                runs.append((active_script, active_text))
+            active_script, active_text = script, char
+    if active_text:
+        runs.append((active_script, active_text))
+    return runs
 
+
+def _text_width(text, size):
+    width = 0
+    for script, segment in _script_runs(text):
+        font = _load_font(size, script)
+        try:
+            width += font.getlength(segment, language="hi" if script == "devanagari" else "en")
+        except TypeError:
+            width += font.getlength(segment)
+    return width
+
+
+def _text_height(text, size):
+    heights = []
+    for script, segment in _script_runs(text):
+        font = _load_font(size, script)
+        bbox = font.getbbox(segment)
+        heights.append(bbox[3] - bbox[1])
+    return max(heights or [size])
+
+
+def _draw_mixed(draw, xy, text, size, fill, stroke_width=0):
+    """Render Hindi and English with separate fonts, retaining Hindi shaping."""
+    x, y = xy
+    for script, segment in _script_runs(text):
+        font = _load_font(size, script)
+        kwargs = {"font": font, "fill": fill, "stroke_width": stroke_width}
+        try:
+            draw.text((x, y), segment, language="hi" if script == "devanagari" else "en", **kwargs)
+        except TypeError:
+            draw.text((x, y), segment, **kwargs)
+        try:
+            x += font.getlength(segment, language="hi" if script == "devanagari" else "en")
+        except TypeError:
+            x += font.getlength(segment)
 
 def _make_square_image(image_url, headline):
     response = requests.get(
@@ -99,14 +142,14 @@ def _make_square_image(image_url, headline):
     source = Image.alpha_composite(source, overlay)
     draw = ImageDraw.Draw(source)
 
-    font = _font(68)
+    headline_size = 68
     # Wrap by Hindi word boundaries and fit headline into at most 3 lines.
     words = re.sub(r"\s+", " ", headline).strip().split()
     lines, current = [], ""
     max_width = 940
     for word in words:
         candidate = f"{current} {word}".strip()
-        if _text_bbox(draw, (0, 0), candidate, font)[2] <= max_width:
+        if _text_width(candidate, headline_size) <= max_width:
             current = candidate
         else:
             if current:
@@ -120,17 +163,16 @@ def _make_square_image(image_url, headline):
         if len(used) < len(words):
             lines[-1] = (lines[-1] + "…")[:80]
 
-    line_heights = [_text_bbox(draw, (0, 0), line, font)[3] for line in lines]
+    line_heights = [_text_height(line, headline_size) for line in lines]
     y = SIZE - 110 - sum(line_heights) - max(12, (len(lines) - 1) * 18)
     for line, line_height in zip(lines, line_heights):
-        _draw_hindi(draw, (72 + 3, y + 3), line, font, fill=(0, 0, 0, 210), stroke_width=1)
-        _draw_hindi(draw, (72, y), line, font, fill=(255, 255, 255, 255), stroke_width=1)
+        _draw_mixed(draw, (75, y + 3), line, headline_size, fill=(0, 0, 0, 210), stroke_width=1)
+        _draw_mixed(draw, (72, y), line, headline_size, fill=(255, 255, 255, 255), stroke_width=1)
         y += line_height + 18
 
     # Small publisher mark; separate from the original featured image.
-    brand_font = _font(30)
     draw.rounded_rectangle((72, 72, 300, 126), radius=18, fill=(180, 20, 35, 235))
-    draw.text((91, 82), "SG NEWS", font=brand_font, fill="white")
+    _draw_mixed(draw, (91, 82), "SG NEWS", 30, fill="white")
     output = io.BytesIO()
     source.convert("RGB").save(output, format="JPEG", quality=90, optimize=True)
     return output.getvalue()
