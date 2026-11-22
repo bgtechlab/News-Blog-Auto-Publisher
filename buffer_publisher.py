@@ -22,20 +22,53 @@ API_URL = "https://api.buffer.com"
 SIZE = 1080
 
 
-def _font(size):
+def _font(size, bold=True):
+    """Load a real Devanagari font and enable Indic shaping (matras/ligatures)."""
+    from pathlib import Path
+    import subprocess
+
     candidates = [
-        "/usr/share/fonts/truetype/noto/NotoSansDevanagari-Bold.ttf",
-        "/usr/share/fonts/truetype/noto/NotoSansDevanagariUI-Bold.ttf",
+        "/usr/share/fonts/truetype/noto/NotoSansDevanagari-Bold.ttf" if bold else
         "/usr/share/fonts/truetype/noto/NotoSansDevanagari-Regular.ttf",
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+        "/usr/share/fonts/truetype/noto/NotoSansDevanagariUI-Bold.ttf" if bold else
+        "/usr/share/fonts/truetype/noto/NotoSansDevanagariUI-Regular.ttf",
     ]
-    for path in candidates:
-        if os.path.exists(path):
+    candidates.extend(str(p) for p in Path("/usr/share/fonts").glob("**/*Devanagari*"))
+    try:
+        matched = subprocess.run(
+            ["fc-match", "-f", "%{file}", "Noto Sans Devanagari:style=" + ("Bold" if bold else "Regular")],
+            capture_output=True, text=True, timeout=5, check=False
+        ).stdout.strip()
+        if matched:
+            candidates.insert(0, matched)
+    except Exception:
+        pass
+
+    for path in dict.fromkeys(candidates):
+        if path and os.path.isfile(path):
             try:
-                return ImageFont.truetype(path, size=size)
+                # RAQM/HarfBuzz is needed to shape Hindi conjuncts and vowel marks correctly.
+                return ImageFont.truetype(path, size=size, layout_engine=ImageFont.Layout.RAQM)
             except Exception:
-                pass
-    return ImageFont.load_default()
+                try:
+                    return ImageFont.truetype(path, size=size)
+                except Exception:
+                    continue
+    raise RuntimeError("Noto Sans Devanagari font unavailable; refusing to create unreadable square glyphs.")
+
+
+def _text_bbox(draw, xy, text, font, **kwargs):
+    try:
+        return draw.textbbox(xy, text, font=font, language="hi", **kwargs)
+    except TypeError:
+        return draw.textbbox(xy, text, font=font, **kwargs)
+
+
+def _draw_hindi(draw, xy, text, font, **kwargs):
+    try:
+        draw.text(xy, text, font=font, language="hi", **kwargs)
+    except TypeError:
+        draw.text(xy, text, font=font, **kwargs)
 
 
 def _make_square_image(image_url, headline):
@@ -73,7 +106,7 @@ def _make_square_image(image_url, headline):
     max_width = 940
     for word in words:
         candidate = f"{current} {word}".strip()
-        if draw.textbbox((0, 0), candidate, font=font)[2] <= max_width:
+        if _text_bbox(draw, (0, 0), candidate, font)[2] <= max_width:
             current = candidate
         else:
             if current:
@@ -87,11 +120,11 @@ def _make_square_image(image_url, headline):
         if len(used) < len(words):
             lines[-1] = (lines[-1] + "…")[:80]
 
-    line_heights = [draw.textbbox((0, 0), line, font=font)[3] for line in lines]
+    line_heights = [_text_bbox(draw, (0, 0), line, font)[3] for line in lines]
     y = SIZE - 110 - sum(line_heights) - max(12, (len(lines) - 1) * 18)
     for line, line_height in zip(lines, line_heights):
-        draw.text((72 + 3, y + 3), line, font=font, fill=(0, 0, 0, 210), stroke_width=1)
-        draw.text((72, y), line, font=font, fill=(255, 255, 255, 255), stroke_width=1)
+        _draw_hindi(draw, (72 + 3, y + 3), line, font, fill=(0, 0, 0, 210), stroke_width=1)
+        _draw_hindi(draw, (72, y), line, font, fill=(255, 255, 255, 255), stroke_width=1)
         y += line_height + 18
 
     # Small publisher mark; separate from the original featured image.
