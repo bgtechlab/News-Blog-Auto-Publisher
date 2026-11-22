@@ -18,6 +18,9 @@ jobs:
         with:
           python-version: "3.11"
 
+      - name: Hindi font install
+        run: sudo apt-get update && sudo apt-get install -y fonts-noto-core
+
       - name: Python deps install
         run: |
           pip install -r requirements.txt
@@ -31,4 +34,5 @@ jobs:
           SITE_BASE_URL: "https://bgnewswab.github.io/sgnewswab"
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          BUFFER_ACCESS_TOKEN: ${{ secrets.BUFFER_ACCESS_TOKEN }}
         run: python news_blog_automation.py
