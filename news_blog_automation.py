@@ -16,6 +16,7 @@ from g4f.client import Client
 from github import Auth, Github
 from github.GithubException import UnknownObjectException, GithubException
 from telegram import Bot
+from buffer_publisher import send_news_post_to_buffer
 
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
@@ -812,6 +813,8 @@ async def process_news(url):
 
     if post_url:
         await send_telegram_post(news_data, seo_data, post_url)
+        # Buffer failure must never undo or fail the website article publication.
+        send_news_post_to_buffer(news_data, seo_data, post_url)
 
     return post_url
 
