@@ -61,13 +61,14 @@ HEADERS = {
 
 client = Client()
 
-# Gemini (PRIMARY) — बाकी bots जैसा 3 API key rotation; g4f सिर्फ़ backup है
-GEMINI_API_KEYS = [k for k in (os.getenv(f"GEMINI_API_KEY_{i}", "").strip() for i in (1, 2, 3)) if k]
-if os.getenv("GEMINI_API_KEY", "").strip():
-    GEMINI_API_KEYS.insert(0, os.getenv("GEMINI_API_KEY").strip())
-GEMINI_MODEL_NAME = os.getenv("GEMINI_MODEL_NAME", "gemini-3.6-flash").strip()
-if not GEMINI_API_KEYS:
-    logging.warning("⚠️ GEMINI_API_KEY_1/2/3 secret नहीं मिला — सिर्फ़ g4f backup चलेगा।")
+# AI: सिर्फ़ मुफ़्त g4f providers (कोई API key नहीं). एक fail हो तो अगला आज़माया जाता है।
+G4F_PROVIDERS = [p.strip() for p in os.getenv(
+    "G4F_PROVIDERS",
+    "ChatGptOss,PhindAi,Pollinations,Cloudflare,Qwen,DeepInfra,Yqcloud,ChatGPT,OperaAria"
+).split(",") if p.strip()]
+G4F_AUTO_MODELS = ["gpt-4o-mini", "gpt-4o", "deepseek-v3", "llama-3.3-70b"]
+AI_ROUNDS = int(os.getenv("AI_ROUNDS", "2"))          # पूरी list कितनी बार घूमे
+AI_CALL_TIMEOUT = int(os.getenv("AI_CALL_TIMEOUT", "150"))  # एक call का max समय (सेकंड)
 
 # ================= 2. ADVANCED SCRAPER =================
 def _has_keyword(text_lower, keywords):
@@ -443,56 +444,53 @@ def _strip_fences(text):
     return re.sub(r"\n?```$", "", text).strip()
 
 
-def _gemini_candidates(prompt):
-    """हर Gemini key से एक-एक जवाब (generator) — rate limit पर अगली key।"""
-    for idx, key in enumerate(GEMINI_API_KEYS, start=1):
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL_NAME}:generateContent"
-        body = {
-            "contents": [{"role": "user", "parts": [{"text": prompt}]}],
-            "generationConfig": {"temperature": 0.7, "responseMimeType": "application/json"},
-        }
-        try:
-            r = requests.post(url, params={"key": key}, json=body, timeout=120)
-            if r.status_code != 200:
-                logging.warning(f"⚠️ Gemini KEY_{idx} HTTP {r.status_code}: {r.text[:200]}")
-                continue
-            parts = r.json().get("candidates", [{}])[0].get("content", {}).get("parts", [])
-            text = "".join(p.get("text", "") for p in parts)
-            if text.strip():
-                logging.info(f"🤖 Gemini KEY_{idx} ({GEMINI_MODEL_NAME}) से जवाब मिला")
-                yield _strip_fences(text)
-        except Exception as e:
-            logging.warning(f"⚠️ Gemini KEY_{idx} error: {e}")
+def _call_with_timeout(fn, timeout):
+    import concurrent.futures as cf
+    ex = cf.ThreadPoolExecutor(max_workers=1)
+    fut = ex.submit(fn)
+    try:
+        return fut.result(timeout=timeout)
+    finally:
+        ex.shutdown(wait=False, cancel_futures=True)
 
 
 def _g4f_candidates(prompt):
-    for model_name in ["gpt-4o-mini", "gpt-4o", "gpt-3.5-turbo"]:
+    """पहले तय providers एक-एक करके, फिर g4f का auto-routing — हर जवाब yield होता है।"""
+    import g4f.Provider as gp
+    attempts = []
+    for name in G4F_PROVIDERS:
+        prov = getattr(gp, name, None)
+        if prov is not None and getattr(prov, "working", True):
+            attempts.append((name, prov, getattr(prov, "default_model", "") or ""))
+    attempts += [(f"auto:{m}", None, m) for m in G4F_AUTO_MODELS]
+
+    for label, prov, model in attempts:
+        def _run():
+            kwargs = {"model": model, "messages": [{"role": "user", "content": prompt}]}
+            if prov is not None:
+                kwargs["provider"] = prov
+            return client.chat.completions.create(**kwargs).choices[0].message.content
         try:
-            time.sleep(1)
-            res = client.chat.completions.create(
-                model=model_name,
-                messages=[{"role": "user", "content": prompt}]
-            )
-            content = res.choices[0].message.content
-            if content and len(content.strip()) > 10:
-                logging.info(f"🤖 g4f {model_name} से जवाब मिला")
-                yield _strip_fences(content)
-        except Exception:
+            content = _call_with_timeout(_run, AI_CALL_TIMEOUT)
+        except Exception as e:
+            logging.warning(f"⚠️ g4f {label} fail: {str(e)[:150]}")
             continue
+        if content and len(content.strip()) > 10:
+            logging.info(f"🤖 g4f {label} से जवाब मिला")
+            yield _strip_fences(content)
 
 
 def get_ai_response(prompt, validate=None):
-    """पहले Gemini, फिर g4f. validate(text) -> (ok, reason) पास न होने पर अगला model।"""
-    for text in _gemini_candidates(prompt):
-        ok, reason = validate(text) if validate else (True, "")
-        if ok:
-            return text
-        logging.warning(f"⚠️ AI जवाब रिजेक्ट: {reason}")
-    for text in _g4f_candidates(prompt):
-        ok, reason = validate(text) if validate else (True, "")
-        if ok:
-            return text
-        logging.warning(f"⚠️ AI जवाब रिजेक्ट: {reason}")
+    """मुफ़्त g4f providers बारी-बारी से; validate(text) -> (ok, reason) पास न हो तो अगला।"""
+    for rnd in range(1, AI_ROUNDS + 1):
+        for text in _g4f_candidates(prompt):
+            ok, reason = validate(text) if validate else (True, "")
+            if ok:
+                return text
+            logging.warning(f"⚠️ AI जवाब रिजेक्ट: {reason}")
+        if rnd < AI_ROUNDS:
+            logging.info(f"🔁 Round {rnd} में सही जवाब नहीं मिला, 20 सेकंड बाद फिर कोशिश...")
+            time.sleep(20)
     return ""
 
 
@@ -584,7 +582,7 @@ def generate_seo_content_hinglish(news_data):
     raw_response = get_ai_response(prompt, validate=_validate)
     if not raw_response:
         # स्रोत का text वैसे का वैसा कभी publish न हो — copy content से SEO और copyright दोनों का नुकसान है
-        raise RuntimeError("AI से मौलिक article नहीं बन पाया (Gemini/g4f fail या कॉपी ज़्यादा) — खबर publish नहीं की गई।")
+        raise RuntimeError("AI से मौलिक article नहीं बन पाया (सभी g4f providers fail या कॉपी ज़्यादा) — खबर publish नहीं की गई।")
     m = re.search(r"\{.*\}", raw_response, re.S)
     raw_response = m.group(0) if m else raw_response
 
