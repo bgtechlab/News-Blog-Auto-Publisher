@@ -64,10 +64,10 @@ client = Client()
 # AI: सिर्फ़ मुफ़्त g4f providers (कोई API key नहीं). एक fail हो तो अगला आज़माया जाता है।
 G4F_PROVIDERS = [p.strip() for p in os.getenv(
     "G4F_PROVIDERS",
-    "ChatGptOss,PhindAi,Pollinations,Cloudflare,Qwen,DeepInfra,Yqcloud,ChatGPT,OperaAria"
+    "Cloudflare"  # 6-Dec run में सिर्फ़ यही चला; बाकी (Qwen, DeepInfra, Pollinations...) बंद/verification माँगते थे
 ).split(",") if p.strip()]
-G4F_AUTO_MODELS = ["gpt-4o-mini", "gpt-4o", "deepseek-v3", "llama-3.3-70b"]
-AI_ROUNDS = int(os.getenv("AI_ROUNDS", "2"))          # पूरी list कितनी बार घूमे
+G4F_AUTO_MODELS = [m.strip() for m in os.getenv("G4F_AUTO_MODELS", "gpt-4o,llama-3.3-70b,gpt-4o-mini").split(",") if m.strip()]
+AI_ROUNDS = int(os.getenv("AI_ROUNDS", "3"))          # पूरी list कितनी बार घूमे
 AI_CALL_TIMEOUT = int(os.getenv("AI_CALL_TIMEOUT", "150"))  # एक call का max समय (सेकंड)
 
 # ================= 2. ADVANCED SCRAPER =================
@@ -510,6 +510,59 @@ def copy_overlap(article_html, source_text):
 MAX_COPY_OVERLAP = float(os.getenv("MAX_COPY_OVERLAP", "0.25"))
 
 
+SECTION_KEYS = {
+    "SEO_TITLE": "seo_title", "META_DESCRIPTION": "meta_description", "URL_SLUG": "url_slug",
+    "FOCUS_KEYWORD": "focus_keyword", "CATEGORY": "category", "TAGS": "tags",
+    "SHORT_SUMMARY": "short_summary", "QUICK_SUMMARY": "quick_summary",
+    "FEATURED_SNIPPET": "featured_snippet", "ARTICLE_BODY": "article_body", "FAQS": "faqs",
+}
+
+
+def _loose_json(text):
+    """AI का JSON अक्सर थोड़ा टूटा होता है (कच्ची newline, आगे-पीछे text) — जितना हो सके पढ़ो।"""
+    m = re.search(r"\{.*\}", text or "", re.S)
+    if not m:
+        return {}
+    for candidate in (m.group(0), re.sub(r",\s*([}\]])", r"\1", m.group(0))):
+        try:
+            data = json.loads(candidate, strict=False)
+            if isinstance(data, dict):
+                return data
+        except Exception:
+            pass
+    return {}
+
+
+def parse_ai_output(text):
+    """@@SECTION@@ format पढ़ो; न मिले तो JSON. हमेशा dict लौटाता है।"""
+    text = _strip_fences(text or "")
+    parts = re.split(r"^\s*[#*\s]*@@\s*([A-Z_]+)\s*@@[*\s]*$", text, flags=re.M)
+    data = {}
+    if len(parts) > 2:
+        for key, val in zip(parts[1::2], parts[2::2]):
+            field = SECTION_KEYS.get(key.strip())
+            val = val.strip()
+            if not field or not val:
+                continue
+            if field == "tags":
+                data[field] = [t.strip(" #") for t in re.split(r"[,\n]", val) if t.strip(" #")][:8]
+            elif field == "quick_summary":
+                data[field] = [re.sub(r"^[-*•\d.)\s]+", "", l).strip() for l in val.splitlines() if l.strip()][:6]
+            elif field == "faqs":
+                qa = re.findall(r"(?:Q|प्रश्न)\s*[:：]\s*(.+?)\s*\n\s*(?:A|उत्तर)\s*[:：]\s*(.+?)(?=\n\s*(?:Q|प्रश्न)\s*[:：]|\Z)", val, re.S)
+                data[field] = [{"question": q.strip(), "answer": a.strip()} for q, a in qa]
+            elif field in ("short_summary", "article_body") and "<" not in val:
+                data[field] = "".join(f"<p>{p.strip()}</p>" for p in re.split(r"\n\s*\n", val) if p.strip())
+            else:
+                data[field] = val if field == "article_body" else " ".join(val.split())
+    if not data.get("article_body"):
+        j = _loose_json(text)
+        if j:
+            data = {**j, **{k: v for k, v in data.items() if v}}
+    return data
+
+
+
 def generate_seo_content_hinglish(news_data):
     title = news_data["title"]
     content = news_data["content"]
@@ -530,45 +583,49 @@ def generate_seo_content_hinglish(news_data):
     5. आँकड़े/स्कोर/तारीखें स्पष्ट लिखो; जहाँ उचित हो एक छोटी <table> या <ul> सूची दो।
     6. "स्रोत के अनुसार", "रिपोर्ट के मुताबिक" जैसे attribution वाक्य इस्तेमाल करो।
     7. भाषा सरल, निष्पक्ष हिंदी; clickbait नहीं। seo_title पूरा वाक्य हो, बीच में कटा न हो।
-    8. सिर्फ़ valid JSON लौटाओ, कोई और टेक्स्ट नहीं।
+    8. जवाब ठीक नीचे दिए गए @@SECTION@@ format में ही दो — हर section नई लाइन पर, कोई JSON या ``` नहीं।
 
     Headline: {title}
     Reference Material: {content}
 
-    Strict JSON Schema Output Format Required:
-    {{
-        "seo_title": "60-65 अक्षरों का बिना Clickbait वाला Focus Keyword युक्त SEO शीर्षक",
-        "meta_description": "150-160 वर्णों का Meta Description जिसमें Focus Keyword हो",
-        "url_slug": "english-seo-friendly-slug",
-        "focus_keyword": "2-4 शब्दों का मुख्य Keyword",
-        "related_keywords": ["Keyword1", "Keyword2", "Keyword3"],
-        "short_summary": "2 छोटे पैराग्राफ में खबर की भूमिका (Short Summary)",
-        "quick_summary": ["बिंदु 1", "बिंदु 2", "बिंदु 3", "बिंदु 4"],
-        "featured_snippet": "40-60 शब्दों में सटीक उत्तर (Featured Snippet Answer)",
-        "article_body": "500-900 शब्दों का अपने शब्दों में लिखा आर्टिकल (HTML <p>, <h2>, <h3>, <ul>, <table>)। इसमें अनिवार्य रूप से <h2> और <h3> Heading टैग्स का प्रयोग करें जैसे: <h2>क्या है मामला?</h2>, <h2>सरकार ने क्या कहा?</h2>, <h2>इससे किसे फायदा होगा?</h2>, <h2>आगे क्या होगा?</h2>। भाषा सरल, निष्पक्ष और पत्रकारिता स्तर की होनी चाहिए।",
-        "faqs": [
-            {{"question": "प्रश्न 1?", "answer": "उत्तर 1"}},
-            {{"question": "प्रश्न 2?", "answer": "उत्तर 2"}},
-            {{"question": "प्रश्न 3?", "answer": "उत्तर 3"}},
-            {{"question": "प्रश्न 4?", "answer": "उत्तर 4"}},
-            {{"question": "प्रश्न 5?", "answer": "उत्तर 5"}}
-        ],
-        "category": "One from [Politics, Sports, Tech, Jobs, Business, Entertainment, National]",
-        "tags": ["Tag1", "Tag2", "Tag3", "Tag4", "Tag5"]
-    }}
+    Output Format (हर @@नाम@@ अलग लाइन पर, उसके नीचे उसका content):
+    @@SEO_TITLE@@
+    60-70 अक्षरों का पूरा, बिना clickbait वाला हिंदी शीर्षक
+    @@META_DESCRIPTION@@
+    150-160 अक्षरों का विवरण
+    @@URL_SLUG@@
+    english-seo-friendly-slug (सिर्फ़ english छोटे अक्षर और -)
+    @@FOCUS_KEYWORD@@
+    2-4 शब्दों का मुख्य keyword
+    @@CATEGORY@@
+    इनमें से एक: Politics, Sports, Tech, Jobs, Business, Entertainment, National
+    @@TAGS@@
+    Tag1, Tag2, Tag3, Tag4, Tag5
+    @@SHORT_SUMMARY@@
+    2-3 वाक्यों में खबर की भूमिका
+    @@QUICK_SUMMARY@@
+    - बिंदु 1
+    - बिंदु 2
+    - बिंदु 3
+    - बिंदु 4
+    @@FEATURED_SNIPPET@@
+    40-60 शब्दों में सीधा उत्तर: क्या हुआ
+    @@ARTICLE_BODY@@
+    500-900 शब्दों का HTML आर्टिकल (<p>, <h2>, <h3>, <ul>, <table>), जैसे <h2>क्या है मामला?</h2>, <h2>किसने क्या कहा?</h2>, <h2>आगे क्या होगा?</h2>
+    @@FAQS@@
+    Q: प्रश्न 1?
+    A: उत्तर 1
+    Q: प्रश्न 2?
+    A: उत्तर 2
+    Q: प्रश्न 3?
+    A: उत्तर 3
+    @@END@@
     """
 
     def _validate(text):
-        try:
-            data = json.loads(text)
-        except Exception:
-            m = re.search(r"\{.*\}", text or "", re.S)
-            try:
-                data = json.loads(m.group(0)) if m else None
-            except Exception:
-                data = None
-        if not isinstance(data, dict):
-            return False, "JSON नहीं है"
+        data = parse_ai_output(text)
+        if not data.get("article_body"):
+            return False, f"article_body नहीं मिला (शुरुआत: {(text or '')[:120]!r})"
         body = str(data.get("article_body") or "")
         words = len(re.sub(r"<[^>]+>", " ", body).split())
         if words < 250:
@@ -583,8 +640,6 @@ def generate_seo_content_hinglish(news_data):
     if not raw_response:
         # स्रोत का text वैसे का वैसा कभी publish न हो — copy content से SEO और copyright दोनों का नुकसान है
         raise RuntimeError("AI से मौलिक article नहीं बन पाया (सभी g4f providers fail या कॉपी ज़्यादा) — खबर publish नहीं की गई।")
-    m = re.search(r"\{.*\}", raw_response, re.S)
-    raw_response = m.group(0) if m else raw_response
 
     # Structured fallback (agar AI ka JSON kharab ya adhura ho)
     cat_fallback = fallback_category_detection(f"{title} {content}")
@@ -604,12 +659,7 @@ def generate_seo_content_hinglish(news_data):
         "tags": ["News", "Updates"],
     }
 
-    try:
-        parsed = json.loads(raw_response)
-        if not isinstance(parsed, dict):
-            parsed = {}
-    except Exception:
-        parsed = {}
+    parsed = parse_ai_output(raw_response)
 
     # AI ke khali/missing fields fallback se bhar jaate hain (KeyError nahi aayega)
     ai_data = {**fallback_data, **{k: v for k, v in parsed.items() if v}}
