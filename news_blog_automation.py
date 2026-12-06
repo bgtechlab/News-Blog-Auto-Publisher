@@ -61,6 +61,14 @@ HEADERS = {
 
 client = Client()
 
+# Gemini (PRIMARY) — बाकी bots जैसा 3 API key rotation; g4f सिर्फ़ backup है
+GEMINI_API_KEYS = [k for k in (os.getenv(f"GEMINI_API_KEY_{i}", "").strip() for i in (1, 2, 3)) if k]
+if os.getenv("GEMINI_API_KEY", "").strip():
+    GEMINI_API_KEYS.insert(0, os.getenv("GEMINI_API_KEY").strip())
+GEMINI_MODEL_NAME = os.getenv("GEMINI_MODEL_NAME", "gemini-3.6-flash").strip()
+if not GEMINI_API_KEYS:
+    logging.warning("⚠️ GEMINI_API_KEY_1/2/3 secret नहीं मिला — सिर्फ़ g4f backup चलेगा।")
+
 # ================= 2. ADVANCED SCRAPER =================
 def _has_keyword(text_lower, keywords):
     """English keywords ko poore shabd ki tarah match karta hai (jaise 'ai' ab 'rain' me nahi milega).
@@ -430,9 +438,35 @@ def scrape_news_article(url):
 
 
 # ================= 3. ENHANCED SEO & AI GENERATOR =================
-def get_ai_response(prompt):
-    models = ["gpt-4o-mini", "gpt-4o", "gpt-3.5-turbo"]
-    for model_name in models:
+def _strip_fences(text):
+    text = re.sub(r"^```[a-zA-Z]*\n?", "", (text or "").strip())
+    return re.sub(r"\n?```$", "", text).strip()
+
+
+def _gemini_candidates(prompt):
+    """हर Gemini key से एक-एक जवाब (generator) — rate limit पर अगली key।"""
+    for idx, key in enumerate(GEMINI_API_KEYS, start=1):
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL_NAME}:generateContent"
+        body = {
+            "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+            "generationConfig": {"temperature": 0.7, "responseMimeType": "application/json"},
+        }
+        try:
+            r = requests.post(url, params={"key": key}, json=body, timeout=120)
+            if r.status_code != 200:
+                logging.warning(f"⚠️ Gemini KEY_{idx} HTTP {r.status_code}: {r.text[:200]}")
+                continue
+            parts = r.json().get("candidates", [{}])[0].get("content", {}).get("parts", [])
+            text = "".join(p.get("text", "") for p in parts)
+            if text.strip():
+                logging.info(f"🤖 Gemini KEY_{idx} ({GEMINI_MODEL_NAME}) से जवाब मिला")
+                yield _strip_fences(text)
+        except Exception as e:
+            logging.warning(f"⚠️ Gemini KEY_{idx} error: {e}")
+
+
+def _g4f_candidates(prompt):
+    for model_name in ["gpt-4o-mini", "gpt-4o", "gpt-3.5-turbo"]:
         try:
             time.sleep(1)
             res = client.chat.completions.create(
@@ -441,11 +475,41 @@ def get_ai_response(prompt):
             )
             content = res.choices[0].message.content
             if content and len(content.strip()) > 10:
-                clean_content = re.sub(r"^```[a-zA-Z]*\n?", "", content.strip())
-                return re.sub(r"\n?```$", "", clean_content)
+                logging.info(f"🤖 g4f {model_name} से जवाब मिला")
+                yield _strip_fences(content)
         except Exception:
             continue
+
+
+def get_ai_response(prompt, validate=None):
+    """पहले Gemini, फिर g4f. validate(text) -> (ok, reason) पास न होने पर अगला model।"""
+    for text in _gemini_candidates(prompt):
+        ok, reason = validate(text) if validate else (True, "")
+        if ok:
+            return text
+        logging.warning(f"⚠️ AI जवाब रिजेक्ट: {reason}")
+    for text in _g4f_candidates(prompt):
+        ok, reason = validate(text) if validate else (True, "")
+        if ok:
+            return text
+        logging.warning(f"⚠️ AI जवाब रिजेक्ट: {reason}")
     return ""
+
+
+def _shingles(text, n=6):
+    words = re.findall(r"\w+", re.sub(r"<[^>]+>", " ", text or "").lower())
+    return {" ".join(words[i:i + n]) for i in range(max(0, len(words) - n + 1))}
+
+
+def copy_overlap(article_html, source_text):
+    """AI article के कितने 6-शब्द टुकड़े स्रोत से हूबहू मिलते हैं (0.0 – 1.0)।"""
+    a = _shingles(article_html)
+    if not a:
+        return 1.0
+    return len(a & _shingles(source_text)) / len(a)
+
+
+MAX_COPY_OVERLAP = float(os.getenv("MAX_COPY_OVERLAP", "0.25"))
 
 
 def generate_seo_content_hinglish(news_data):
@@ -454,8 +518,21 @@ def generate_seo_content_hinglish(news_data):
     source_url = news_data["source_url"]
 
     prompt = f"""
-    तुम एक Professional Hindi SEO News Editor और Google News Expert हो।
-    दिए गए न्यूज आर्टिकल को बिना तथ्य बदले Google Search, Google News और Google Discover के लिए पूरी तरह SEO Optimized JSON Structure में लिखो।
+    तुम एक Professional Hindi News Editor हो। नीचे दी गई Reference Material सिर्फ़ तथ्यों का स्रोत है।
+    इसी खबर पर SG News के लिए एक बिल्कुल नई, मौलिक हिंदी रिपोर्ट लिखो जो Google Search, Google News
+    और AI Search (ChatGPT, Gemini, Perplexity) में उद्धृत (cite) होने लायक हो।
+
+    सख़्त नियम:
+    1. अपने शब्दों में लिखो — स्रोत का कोई भी वाक्य या 6 से ज़्यादा शब्दों का टुकड़ा हूबहू कॉपी मत करो।
+       (किसी व्यक्ति का सीधा बयान quote कर सकते हो, पर "उन्होंने कहा" के साथ और छोटा।)
+    2. सिर्फ़ Reference Material में दिए तथ्य लिखो। कोई नया आँकड़ा, तारीख, नाम या बयान मत गढ़ो।
+       जो पता नहीं, उसके बारे में अनुमान मत लगाओ।
+    3. article_body का पहला <p> 40-60 शब्दों में पूरी खबर बताए: कौन, क्या, कब, कहाँ, क्यों।
+    4. हर <h2> के ठीक नीचे पहला वाक्य उस heading के सवाल का सीधा जवाब हो; पैराग्राफ 2-4 वाक्य के रखो।
+    5. आँकड़े/स्कोर/तारीखें स्पष्ट लिखो; जहाँ उचित हो एक छोटी <table> या <ul> सूची दो।
+    6. "स्रोत के अनुसार", "रिपोर्ट के मुताबिक" जैसे attribution वाक्य इस्तेमाल करो।
+    7. भाषा सरल, निष्पक्ष हिंदी; clickbait नहीं। seo_title पूरा वाक्य हो, बीच में कटा न हो।
+    8. सिर्फ़ valid JSON लौटाओ, कोई और टेक्स्ट नहीं।
 
     Headline: {title}
     Reference Material: {content}
@@ -470,7 +547,7 @@ def generate_seo_content_hinglish(news_data):
         "short_summary": "2 छोटे पैराग्राफ में खबर की भूमिका (Short Summary)",
         "quick_summary": ["बिंदु 1", "बिंदु 2", "बिंदु 3", "बिंदु 4"],
         "featured_snippet": "40-60 शब्दों में सटीक उत्तर (Featured Snippet Answer)",
-        "article_body": "700-1000 शब्दों का विस्तार से लिखा गया आर्टिकल। इसमें अनिवार्य रूप से <h2> और <h3> Heading टैग्स का प्रयोग करें जैसे: <h2>क्या है मामला?</h2>, <h2>सरकार ने क्या कहा?</h2>, <h2>इससे किसे फायदा होगा?</h2>, <h2>आगे क्या होगा?</h2>। भाषा सरल, निष्पक्ष और पत्रकारिता स्तर की होनी चाहिए।",
+        "article_body": "500-900 शब्दों का अपने शब्दों में लिखा आर्टिकल (HTML <p>, <h2>, <h3>, <ul>, <table>)। इसमें अनिवार्य रूप से <h2> और <h3> Heading टैग्स का प्रयोग करें जैसे: <h2>क्या है मामला?</h2>, <h2>सरकार ने क्या कहा?</h2>, <h2>इससे किसे फायदा होगा?</h2>, <h2>आगे क्या होगा?</h2>। भाषा सरल, निष्पक्ष और पत्रकारिता स्तर की होनी चाहिए।",
         "faqs": [
             {{"question": "प्रश्न 1?", "answer": "उत्तर 1"}},
             {{"question": "प्रश्न 2?", "answer": "उत्तर 2"}},
@@ -483,7 +560,33 @@ def generate_seo_content_hinglish(news_data):
     }}
     """
 
-    raw_response = get_ai_response(prompt)
+    def _validate(text):
+        try:
+            data = json.loads(text)
+        except Exception:
+            m = re.search(r"\{.*\}", text or "", re.S)
+            try:
+                data = json.loads(m.group(0)) if m else None
+            except Exception:
+                data = None
+        if not isinstance(data, dict):
+            return False, "JSON नहीं है"
+        body = str(data.get("article_body") or "")
+        words = len(re.sub(r"<[^>]+>", " ", body).split())
+        if words < 250:
+            return False, f"article_body बहुत छोटा ({words} शब्द)"
+        overlap = copy_overlap(body, content)
+        if overlap > MAX_COPY_OVERLAP:
+            return False, f"स्रोत से {overlap:.0%} हूबहू कॉपी"
+        logging.info(f"✅ AI article: {words} शब्द, स्रोत से मिलान {overlap:.0%}")
+        return True, ""
+
+    raw_response = get_ai_response(prompt, validate=_validate)
+    if not raw_response:
+        # स्रोत का text वैसे का वैसा कभी publish न हो — copy content से SEO और copyright दोनों का नुकसान है
+        raise RuntimeError("AI से मौलिक article नहीं बन पाया (Gemini/g4f fail या कॉपी ज़्यादा) — खबर publish नहीं की गई।")
+    m = re.search(r"\{.*\}", raw_response, re.S)
+    raw_response = m.group(0) if m else raw_response
 
     # Structured fallback (agar AI ka JSON kharab ya adhura ho)
     cat_fallback = fallback_category_detection(f"{title} {content}")
@@ -512,6 +615,10 @@ def generate_seo_content_hinglish(news_data):
 
     # AI ke khali/missing fields fallback se bhar jaate hain (KeyError nahi aayega)
     ai_data = {**fallback_data, **{k: v for k, v in parsed.items() if v}}
+
+    # static पेज का URL इसी slug से बनता है — सिर्फ़ english a-z, 0-9 और "-"
+    clean_slug = re.sub(r"[^a-z0-9]+", "-", str(ai_data.get("url_slug", "")).lower()).strip("-")
+    ai_data["url_slug"] = "-".join(clean_slug.split("-")[:9]) or f"news-{int(time.time())}"
 
     valid_categories = ["Politics", "Sports", "Tech", "Jobs", "Business", "Entertainment", "National"]
     if ai_data.get("category") not in valid_categories:
@@ -714,23 +821,9 @@ def publish_to_github_batch(seo_data, news_data):
             repo.create_file(json_file_path, f"Auto Create ID {new_id}: {seo_data['seo_title']}", updated_json_str, branch="main")
 
 
-        try:
-            r_file = repo.get_contents("robots.txt", ref="main")
-            repo.update_file("robots.txt", "Auto Update robots.txt", generate_robots_txt(), r_file.sha, branch="main")
-        except UnknownObjectException as e:
-            if getattr(e, "status", None) != 404:
-                raise
-            repo.create_file("robots.txt", "Auto Create robots.txt", generate_robots_txt(), branch="main")
-
-
-        try:
-            s_file = repo.get_contents("sitemap.xml", ref="main")
-            repo.update_file("sitemap.xml", "Auto Update sitemap.xml", generate_sitemap_xml(existing_data), s_file.sha, branch="main")
-        except UnknownObjectException as e:
-            if getattr(e, "status", None) != 404:
-                raise
-            repo.create_file("sitemap.xml", "Auto Create sitemap.xml", generate_sitemap_xml(existing_data), branch="main")
-
+        # sitemap.xml / robots.txt / llms.txt और हर खबर का static पेज अब site repo का
+        # "Build static SEO pages" GitHub Action (scripts/build_static.py) बनाता है,
+        # जो data/news.json बदलते ही अपने-आप चलता है। यहाँ से उन्हें overwrite नहीं करते।
 
         logging.info(f"✅ पब्लिश सफल! URL: {published_url}")
         return published_url
