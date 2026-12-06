@@ -536,12 +536,13 @@ def _loose_json(text):
 def parse_ai_output(text):
     """@@SECTION@@ format पढ़ो; न मिले तो JSON. हमेशा dict लौटाता है।"""
     text = _strip_fences(text or "")
-    parts = re.split(r"^\s*[#*\s]*@@\s*([A-Z_]+)\s*@@[*\s]*$", text, flags=re.M)
+    parts = re.split(r"@@\s*([A-Za-z_ ]{3,30}?)\s*@@", text)
     data = {}
     if len(parts) > 2:
         for key, val in zip(parts[1::2], parts[2::2]):
-            field = SECTION_KEYS.get(key.strip())
-            val = val.strip()
+            k = re.sub(r"[\s_]+", "_", key.strip().upper())
+            field = SECTION_KEYS.get(k) or ("article_body" if "BODY" in k or k.startswith("ARTICLE") else None)
+            val = re.sub(r"^[\s#*`]+|[\s#*`]+$", "", re.sub(r"^```[a-z]*\s*|\s*```$", "", val.strip()))
             if not field or not val:
                 continue
             if field == "tags":
@@ -555,6 +556,11 @@ def parse_ai_output(text):
                 data[field] = "".join(f"<p>{p.strip()}</p>" for p in re.split(r"\n\s*\n", val) if p.strip())
             else:
                 data[field] = val if field == "article_body" else " ".join(val.split())
+    if not data.get("article_body") and len(parts) > 2:
+        # नाम गड़बड़ हो तो सबसे लंबा हिस्सा ही article मानो
+        longest = max(parts[2::2], key=lambda v: len(v.strip()), default="").strip()
+        if len(longest.split()) >= 250:
+            data["article_body"] = longest if "<" in longest else "".join(f"<p>{q.strip()}</p>" for q in re.split(r"\n\s*\n", longest) if q.strip())
     if not data.get("article_body"):
         j = _loose_json(text)
         if j:
@@ -625,7 +631,7 @@ def generate_seo_content_hinglish(news_data):
     def _validate(text):
         data = parse_ai_output(text)
         if not data.get("article_body"):
-            return False, f"article_body नहीं मिला (शुरुआत: {(text or '')[:120]!r})"
+            return False, f"article_body नहीं मिला; मिले sections: {re.findall(r'@@\\s*([A-Za-z_ ]+?)\\s*@@', text or '')}, कुल {len((text or '').split())} शब्द"
         body = str(data.get("article_body") or "")
         words = len(re.sub(r"<[^>]+>", " ", body).split())
         if words < 250:
