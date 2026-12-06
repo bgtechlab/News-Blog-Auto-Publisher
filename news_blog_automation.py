@@ -819,9 +819,24 @@ def publish_to_github_batch(seo_data, news_data):
             repo.create_file(json_file_path, f"Auto Create ID {new_id}: {seo_data['seo_title']}", updated_json_str, branch="main")
 
 
-        # sitemap.xml / robots.txt / llms.txt और हर खबर का static पेज अब site repo का
-        # "Build static SEO pages" GitHub Action (scripts/build_static.py) बनाता है,
-        # जो data/news.json बदलते ही अपने-आप चलता है। यहाँ से उन्हें overwrite नहीं करते।
+        # अगर site repo में scripts/build_static.py है तो sitemap/robots/static पेज वही
+        # GitHub Action बनाता है — यहाँ से overwrite नहीं करते। न हो तो पुराना तरीका।
+        try:
+            repo.get_contents("scripts/build_static.py", ref="main")
+            site_builder = True
+        except UnknownObjectException:
+            site_builder = False
+
+        if not site_builder:
+            for path, text in (("robots.txt", generate_robots_txt()),
+                               ("sitemap.xml", generate_sitemap_xml(existing_data))):
+                try:
+                    f = repo.get_contents(path, ref="main")
+                    repo.update_file(path, f"Auto Update {path}", text, f.sha, branch="main")
+                except UnknownObjectException as e:
+                    if getattr(e, "status", None) != 404:
+                        raise
+                    repo.create_file(path, f"Auto Create {path}", text, branch="main")
 
         logging.info(f"✅ पब्लिश सफल! URL: {published_url}")
         return published_url
