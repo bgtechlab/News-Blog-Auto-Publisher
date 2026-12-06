@@ -617,8 +617,6 @@ def generate_seo_content_hinglish(news_data):
     - बिंदु 4
     @@FEATURED_SNIPPET@@
     40-60 शब्दों में सीधा उत्तर: क्या हुआ
-    @@ARTICLE_BODY@@
-    500-900 शब्दों का HTML आर्टिकल (<p>, <h2>, <h3>, <ul>, <table>), जैसे <h2>क्या है मामला?</h2>, <h2>किसने क्या कहा?</h2>, <h2>आगे क्या होगा?</h2>
     @@FAQS@@
     Q: प्रश्न 1?
     A: उत्तर 1
@@ -629,25 +627,56 @@ def generate_seo_content_hinglish(news_data):
     @@END@@
     """
 
-    def _validate(text):
-        data = parse_ai_output(text)
-        if not data.get("article_body"):
-            found = SECTION_FIND.findall(text or "")
-            return False, f"article_body नहीं मिला; मिले sections: {found}, कुल {len((text or '').split())} शब्द"
-        body = str(data.get("article_body") or "")
+    # दो चरण: (1) मेटा/सारांश/FAQ छोटे जवाब में, (2) लेख अलग call में — मुफ़्त models लंबा
+    # structured जवाब बीच में छोड़ देते थे, अलग call में पूरा लेख देते हैं।
+    def _validate_meta(text):
+        d = parse_ai_output(text)
+        if not d.get("seo_title") or not (d.get("short_summary") or d.get("featured_snippet")):
+            return False, f"मेटा अधूरा; मिले sections: {SECTION_FIND.findall(text or '')}"
+        return True, ""
+
+    def _clean_body(text):
+        t = _strip_fences(text or "")
+        t = re.sub(r"^\s*[#*\s]*@@[A-Za-z_ ]+@@[*\s]*$", "", t, flags=re.M).strip()
+        if "<p" not in t:
+            t = "".join(f"<p>{q.strip()}</p>" for q in re.split(r"\n\s*\n", t) if q.strip())
+        return t
+
+    def _validate_body(text):
+        body = _clean_body(text)
         words = len(re.sub(r"<[^>]+>", " ", body).split())
         if words < 250:
-            return False, f"article_body बहुत छोटा ({words} शब्द)"
+            return False, f"लेख बहुत छोटा ({words} शब्द)"
         overlap = copy_overlap(body, content)
         if overlap > MAX_COPY_OVERLAP:
             return False, f"स्रोत से {overlap:.0%} हूबहू कॉपी"
         logging.info(f"✅ AI article: {words} शब्द, स्रोत से मिलान {overlap:.0%}")
         return True, ""
 
-    raw_response = get_ai_response(prompt, validate=_validate)
-    if not raw_response:
+    body_prompt = f"""
+    तुम एक Professional Hindi News Editor हो। नीचे की Reference Material सिर्फ़ तथ्यों का स्रोत है।
+    इस खबर पर SG News के लिए 450-700 शब्दों की बिल्कुल मौलिक हिंदी रिपोर्ट सिर्फ़ HTML में लिखो
+    (<p>, <h2>, <h3>, <ul>)। कोई भूमिका, JSON, markdown या ``` मत लिखो — सीधे लेख शुरू करो।
+
+    नियम:
+    1. अपने शब्दों में लिखो; स्रोत का कोई वाक्य या 6+ शब्दों का टुकड़ा हूबहू कॉपी मत करो।
+    2. सिर्फ़ दिए गए तथ्य लिखो; कोई नया आँकड़ा, नाम, तारीख या बयान मत गढ़ो।
+    3. पहला <p> 40-60 शब्दों में पूरी खबर बताए: कौन, क्या, कब, कहाँ, क्यों।
+    4. 3-4 <h2> heading रखो (जैसे क्या है मामला?, किसने क्या कहा?, आगे क्या होगा?); हर heading के नीचे पहला वाक्य उसका सीधा जवाब हो।
+    5. "स्रोत के अनुसार", "रिपोर्ट के मुताबिक" जैसे attribution इस्तेमाल करो। भाषा सरल और निष्पक्ष।
+
+    Headline: {title}
+    Reference Material: {content}
+    """
+
+    meta_raw = get_ai_response(prompt, validate=_validate_meta)
+    if not meta_raw:
+        logging.warning("⚠️ मेटा नहीं बना; title-आधारित fallback मेटा इस्तेमाल होगा।")
+    body_raw = get_ai_response(body_prompt, validate=_validate_body)
+    if not body_raw:
         # स्रोत का text वैसे का वैसा कभी publish न हो — copy content से SEO और copyright दोनों का नुकसान है
         raise RuntimeError("AI से मौलिक article नहीं बन पाया (सभी g4f providers fail या कॉपी ज़्यादा) — खबर publish नहीं की गई।")
+    raw_response = meta_raw or ""
 
     # Structured fallback (agar AI ka JSON kharab ya adhura ho)
     cat_fallback = fallback_category_detection(f"{title} {content}")
@@ -668,6 +697,7 @@ def generate_seo_content_hinglish(news_data):
     }
 
     parsed = parse_ai_output(raw_response)
+    parsed["article_body"] = _clean_body(body_raw)
 
     # AI ke khali/missing fields fallback se bhar jaate hain (KeyError nahi aayega)
     ai_data = {**fallback_data, **{k: v for k, v in parsed.items() if v}}
