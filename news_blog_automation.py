@@ -510,6 +510,7 @@ def copy_overlap(article_html, source_text):
 MAX_COPY_OVERLAP = float(os.getenv("MAX_COPY_OVERLAP", "0.25"))
 
 
+SECTION_FIND = re.compile(r"@@\s*([A-Za-z_ ]+?)\s*@@")
 SECTION_KEYS = {
     "SEO_TITLE": "seo_title", "META_DESCRIPTION": "meta_description", "URL_SLUG": "url_slug",
     "FOCUS_KEYWORD": "focus_keyword", "CATEGORY": "category", "TAGS": "tags",
@@ -631,7 +632,8 @@ def generate_seo_content_hinglish(news_data):
     def _validate(text):
         data = parse_ai_output(text)
         if not data.get("article_body"):
-            return False, f"article_body नहीं मिला; मिले sections: {re.findall(r'@@\\s*([A-Za-z_ ]+?)\\s*@@', text or '')}, कुल {len((text or '').split())} शब्द"
+            found = SECTION_FIND.findall(text or "")
+            return False, f"article_body नहीं मिला; मिले sections: {found}, कुल {len((text or '').split())} शब्द"
         body = str(data.get("article_body") or "")
         words = len(re.sub(r"<[^>]+>", " ", body).split())
         if words < 250:
