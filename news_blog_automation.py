@@ -480,15 +480,16 @@ def _g4f_candidates(prompt):
             yield _strip_fences(content)
 
 
-def get_ai_response(prompt, validate=None):
+def get_ai_response(prompt, validate=None, rounds=None):
     """मुफ़्त g4f providers बारी-बारी से; validate(text) -> (ok, reason) पास न हो तो अगला।"""
-    for rnd in range(1, AI_ROUNDS + 1):
+    total_rounds = rounds or AI_ROUNDS
+    for rnd in range(1, total_rounds + 1):
         for text in _g4f_candidates(prompt):
             ok, reason = validate(text) if validate else (True, "")
             if ok:
                 return text
             logging.warning(f"⚠️ AI जवाब रिजेक्ट: {reason}")
-        if rnd < AI_ROUNDS:
+        if rnd < total_rounds:
             logging.info(f"🔁 Round {rnd} में सही जवाब नहीं मिला, 20 सेकंड बाद फिर कोशिश...")
             time.sleep(20)
     return ""
@@ -642,37 +643,64 @@ def generate_seo_content_hinglish(news_data):
             t = "".join(f"<p>{q.strip()}</p>" for q in re.split(r"\n\s*\n", t) if q.strip())
         return t
 
-    def _validate_body(text):
+    # मुफ़्त models एक बार में ~150-200 शब्द ही देते हैं, इसलिए लेख हिस्सों में बनता है
+    # (हर call = एक <h2> + पैराग्राफ); स्रोत भी ~350 शब्द का होता है, इसलिए लक्ष्य 250-450 शब्द।
+    SECTIONS = [
+        ("intro", "बिना heading के सिर्फ़ एक <p> (40-60 शब्द) जिसमें पूरी खबर हो: कौन, क्या, कब, कहाँ, क्यों।"),
+        ("क्या है मामला?", "<h2>क्या है मामला?</h2> और उसके नीचे 2 <p> (कुल 80-120 शब्द)। पहला वाक्य सीधा जवाब हो।"),
+        ("मुख्य बातें और बयान", "<h2> (खबर के हिसाब से उचित heading) और उसके नीचे 2 <p> या <ul> (कुल 80-120 शब्द): किसने क्या कहा, आँकड़े/तथ्य।"),
+        ("आगे क्या?", "<h2>आगे क्या होगा?</h2> और 1-2 <p> (कुल 50-90 शब्द): आगे की संभावित कार्रवाई, सिर्फ़ खबर में दिए तथ्यों के आधार पर।"),
+    ]
+
+    def _section_validator(text):
         body = _clean_body(text)
         words = len(re.sub(r"<[^>]+>", " ", body).split())
-        if words < 250:
-            return False, f"लेख बहुत छोटा ({words} शब्द)"
+        if words < 35:
+            return False, f"हिस्सा बहुत छोटा ({words} शब्द)"
         overlap = copy_overlap(body, content)
         if overlap > MAX_COPY_OVERLAP:
             return False, f"स्रोत से {overlap:.0%} हूबहू कॉपी"
-        logging.info(f"✅ AI article: {words} शब्द, स्रोत से मिलान {overlap:.0%}")
         return True, ""
 
-    body_prompt = f"""
+    def _generate_body():
+        parts, done, failed = [], [], 0
+        for name, instr in SECTIONS:
+            earlier = ("पहले लिखे जा चुके हिस्से (दोहराना मत): " + " | ".join(done)) if done else ""
+            sec_prompt = f"""
     तुम एक Professional Hindi News Editor हो। नीचे की Reference Material सिर्फ़ तथ्यों का स्रोत है।
-    इस खबर पर SG News के लिए 450-700 शब्दों की बिल्कुल मौलिक हिंदी रिपोर्ट सिर्फ़ HTML में लिखो
-    (<p>, <h2>, <h3>, <ul>)। कोई भूमिका, JSON, markdown या ``` मत लिखो — सीधे लेख शुरू करो।
-
-    नियम:
-    1. अपने शब्दों में लिखो; स्रोत का कोई वाक्य या 6+ शब्दों का टुकड़ा हूबहू कॉपी मत करो।
-    2. सिर्फ़ दिए गए तथ्य लिखो; कोई नया आँकड़ा, नाम, तारीख या बयान मत गढ़ो।
-    3. पहला <p> 40-60 शब्दों में पूरी खबर बताए: कौन, क्या, कब, कहाँ, क्यों।
-    4. 3-4 <h2> heading रखो (जैसे क्या है मामला?, किसने क्या कहा?, आगे क्या होगा?); हर heading के नीचे पहला वाक्य उसका सीधा जवाब हो।
-    5. "स्रोत के अनुसार", "रिपोर्ट के मुताबिक" जैसे attribution इस्तेमाल करो। भाषा सरल और निष्पक्ष।
+    इस खबर के लेख का सिर्फ़ यह हिस्सा अपने शब्दों में लिखो: {instr}
+    सिर्फ़ HTML लिखो — कोई भूमिका, markdown, JSON या ``` नहीं।
+    नियम: स्रोत का कोई वाक्य या 6+ शब्दों का टुकड़ा हूबहू कॉपी मत करो; कोई नया आँकड़ा/नाम/बयान मत गढ़ो;
+    भाषा सरल और निष्पक्ष हिंदी।
+    {earlier}
 
     Headline: {title}
     Reference Material: {content}
     """
+            raw = get_ai_response(sec_prompt, validate=_section_validator, rounds=2)
+            if raw:
+                html_part = _clean_body(raw)
+                parts.append(html_part)
+                done.append(re.sub(r"<[^>]+>", " ", html_part).split("।")[0].strip()[:80])
+                logging.info(f"✅ हिस्सा '{name}' बन गया")
+            else:
+                logging.warning(f"⚠️ हिस्सा '{name}' नहीं बना")
+                failed += 1
+                if failed >= 2:   # 2 हिस्से fail = 3 का लक्ष्य अब पूरा नहीं हो सकता
+                    logging.warning("⚠️ 2 हिस्से fail — आगे कोशिश बेकार, रुक रहा हूँ।")
+                    break
+        body = "\n".join(parts)
+        words = len(re.sub(r"<[^>]+>", " ", body).split())
+        overlap = copy_overlap(body, content)
+        logging.info(f"📝 लेख: {len(parts)}/{len(SECTIONS)} हिस्से, {words} शब्द, स्रोत से मिलान {overlap:.0%}")
+        if len(parts) >= 3 and words >= 200 and overlap <= MAX_COPY_OVERLAP:
+            return body
+        return ""
 
     meta_raw = get_ai_response(prompt, validate=_validate_meta)
     if not meta_raw:
         logging.warning("⚠️ मेटा नहीं बना; title-आधारित fallback मेटा इस्तेमाल होगा।")
-    body_raw = get_ai_response(body_prompt, validate=_validate_body)
+    body_raw = _generate_body()
     if not body_raw:
         # स्रोत का text वैसे का वैसा कभी publish न हो — copy content से SEO और copyright दोनों का नुकसान है
         raise RuntimeError("AI से मौलिक article नहीं बन पाया (सभी g4f providers fail या कॉपी ज़्यादा) — खबर publish नहीं की गई।")
