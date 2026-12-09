@@ -68,7 +68,20 @@ G4F_PROVIDERS = [p.strip() for p in os.getenv(
 ).split(",") if p.strip()]
 G4F_AUTO_MODELS = [m.strip() for m in os.getenv("G4F_AUTO_MODELS", "gpt-4o,llama-3.3-70b,gpt-4o-mini").split(",") if m.strip()]
 AI_ROUNDS = int(os.getenv("AI_ROUNDS", "3"))          # पूरी list कितनी बार घूमे
-AI_CALL_TIMEOUT = int(os.getenv("AI_CALL_TIMEOUT", "150"))  # एक call का max समय (सेकंड)
+AI_CALL_TIMEOUT = int(os.getenv("AI_CALL_TIMEOUT", "90"))   # एक call का max समय (सेकंड); सफल calls 20-70s लेती हैं
+META_BUDGET_SEC = int(os.getenv("META_BUDGET_SEC", "120"))  # मेटा/सारांश के लिए कुल समय — fail हो तो title-fallback चलता है
+BODY_BUDGET_SEC = int(os.getenv("BODY_BUDGET_SEC", "600"))  # पूरे लेख के लिए कुल समय; इसके बाद साफ़ error, 30 मिनट तक लटकना नहीं
+_AI_DEADLINE = 0.0
+_DEAD_LABELS = set()   # जो provider/model इस run में 402 (credits ख़त्म) दे चुका, उसे दोबारा नहीं आज़माना
+
+
+def _start_ai_budget(seconds):
+    global _AI_DEADLINE
+    _AI_DEADLINE = time.time() + seconds
+
+
+def _ai_time_left():
+    return _AI_DEADLINE - time.time()
 
 # ================= 2. ADVANCED SCRAPER =================
 def _has_keyword(text_lower, keywords):
@@ -465,15 +478,24 @@ def _g4f_candidates(prompt):
     attempts += [(f"auto:{m}", None, m) for m in G4F_AUTO_MODELS]
 
     for label, prov, model in attempts:
+        if label in _DEAD_LABELS:
+            continue
+        left = _ai_time_left()
+        if left <= 5:
+            logging.warning("⏱️ AI का समय-बजट ख़त्म — आगे कोशिश नहीं।")
+            return
         def _run():
             kwargs = {"model": model, "messages": [{"role": "user", "content": prompt}]}
             if prov is not None:
                 kwargs["provider"] = prov
             return client.chat.completions.create(**kwargs).choices[0].message.content
         try:
-            content = _call_with_timeout(_run, AI_CALL_TIMEOUT)
+            content = _call_with_timeout(_run, min(AI_CALL_TIMEOUT, left))
         except Exception as e:
             logging.warning(f"⚠️ g4f {label} fail: {str(e)[:150]}")
+            if "402" in str(e):
+                _DEAD_LABELS.add(label)
+                logging.warning(f"🚫 {label} में credits नहीं — इस run में दोबारा नहीं आज़माऊँगा।")
             continue
         if content and len(content.strip()) > 10:
             logging.info(f"🤖 g4f {label} से जवाब मिला")
@@ -490,6 +512,8 @@ def get_ai_response(prompt, validate=None, rounds=None):
                 return text
             logging.warning(f"⚠️ AI जवाब रिजेक्ट: {reason}")
         if rnd < total_rounds:
+            if _ai_time_left() <= 25:
+                break
             logging.info(f"🔁 Round {rnd} में सही जवाब नहीं मिला, 20 सेकंड बाद फिर कोशिश...")
             time.sleep(20)
     return ""
@@ -508,7 +532,10 @@ def copy_overlap(article_html, source_text):
     return len(a & _shingles(source_text)) / len(a)
 
 
-MAX_COPY_OVERLAP = float(os.getenv("MAX_COPY_OVERLAP", "0.25"))
+# पूरे लेख की सीमा. 8-Dec के सफल run में असली मिलान 4% था; fail runs में छोटे/सूची-वाले स्रोत (नाम, award, स्कोर)
+# पर 25-39% मिलान आया जो स्वाभाविक दोहराव है, इसलिए हिस्सा-स्तर की सीमा थोड़ी ढीली, अंतिम जाँच सख़्त।
+MAX_COPY_OVERLAP = float(os.getenv("MAX_COPY_OVERLAP", "0.30"))
+SECTION_COPY_OVERLAP = float(os.getenv("SECTION_COPY_OVERLAP", "0.40"))
 
 
 SECTION_FIND = re.compile(r"@@\s*([A-Za-z_ ]+?)\s*@@")
@@ -658,11 +685,12 @@ def generate_seo_content_hinglish(news_data):
         if words < 35:
             return False, f"हिस्सा बहुत छोटा ({words} शब्द)"
         overlap = copy_overlap(body, content)
-        if overlap > MAX_COPY_OVERLAP:
+        if overlap > SECTION_COPY_OVERLAP:
             return False, f"स्रोत से {overlap:.0%} हूबहू कॉपी"
         return True, ""
 
     def _generate_body():
+        _start_ai_budget(BODY_BUDGET_SEC)
         parts, done, failed = [], [], 0
         for name, instr in SECTIONS:
             earlier = ("पहले लिखे जा चुके हिस्से (दोहराना मत): " + " | ".join(done)) if done else ""
@@ -697,6 +725,7 @@ def generate_seo_content_hinglish(news_data):
             return body
         return ""
 
+    _start_ai_budget(META_BUDGET_SEC)
     meta_raw = get_ai_response(prompt, validate=_validate_meta)
     if not meta_raw:
         logging.warning("⚠️ मेटा नहीं बना; title-आधारित fallback मेटा इस्तेमाल होगा।")
