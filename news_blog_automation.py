@@ -64,15 +64,17 @@ client = Client()
 # AI: सिर्फ़ मुफ़्त g4f providers (कोई API key नहीं). एक fail हो तो अगला आज़माया जाता है।
 G4F_PROVIDERS = [p.strip() for p in os.getenv(
     "G4F_PROVIDERS",
-    "Cloudflare"  # 6-Dec run में सिर्फ़ यही चला; बाकी (Qwen, DeepInfra, Pollinations...) बंद/verification माँगते थे
+    "Cloudflare"  # आखिरी विकल्प: 10-Dec run में हर बार timeout हुआ
 ).split(",") if p.strip()]
-G4F_AUTO_MODELS = [m.strip() for m in os.getenv("G4F_AUTO_MODELS", "gpt-4o,llama-3.3-70b,gpt-4o-mini").split(",") if m.strip()]
+G4F_AUTO_MODELS = [m.strip() for m in os.getenv("G4F_AUTO_MODELS", "gpt-4o-mini,gpt-4o").split(",") if m.strip()]
 AI_ROUNDS = int(os.getenv("AI_ROUNDS", "3"))          # पूरी list कितनी बार घूमे
 AI_CALL_TIMEOUT = int(os.getenv("AI_CALL_TIMEOUT", "90"))   # एक call का max समय (सेकंड); सफल calls 20-70s लेती हैं
 META_BUDGET_SEC = int(os.getenv("META_BUDGET_SEC", "120"))  # मेटा/सारांश के लिए कुल समय — fail हो तो title-fallback चलता है
-BODY_BUDGET_SEC = int(os.getenv("BODY_BUDGET_SEC", "600"))  # पूरे लेख के लिए कुल समय; इसके बाद साफ़ error, 30 मिनट तक लटकना नहीं
+BODY_BUDGET_SEC = int(os.getenv("BODY_BUDGET_SEC", "900"))  # पूरे लेख के लिए कुल समय; इसके बाद साफ़ error, 30 मिनट तक लटकना नहीं
 _AI_DEADLINE = 0.0
 _DEAD_LABELS = set()   # जो provider/model इस run में 402 (credits ख़त्म) दे चुका, उसे दोबारा नहीं आज़माना
+_STRIKES = {}          # label -> लगातार कितनी बार fail/बेकार जवाब
+MAX_STRIKES = 3
 
 
 def _start_ai_budget(seconds):
@@ -470,16 +472,19 @@ def _call_with_timeout(fn, timeout):
 def _g4f_candidates(prompt):
     """पहले तय providers एक-एक करके, फिर g4f का auto-routing — हर जवाब yield होता है।"""
     import g4f.Provider as gp
-    attempts = []
+    attempts = [(f"auto:{m}", None, m) for m in G4F_AUTO_MODELS]
     for name in G4F_PROVIDERS:
         prov = getattr(gp, name, None)
         if prov is not None and getattr(prov, "working", True):
             attempts.append((name, prov, getattr(prov, "default_model", "") or ""))
-    attempts += [(f"auto:{m}", None, m) for m in G4F_AUTO_MODELS]
+    attempts = [a for a in attempts if a[0] not in _DEAD_LABELS]
+    # लगातार fail होने वाले छोड़ो; सब ऐसे ही हों तो सबको फिर मौका दो
+    healthy = [a for a in attempts if _STRIKES.get(a[0], 0) < MAX_STRIKES]
+    if not healthy:
+        _STRIKES.clear()
+        healthy = attempts
 
-    for label, prov, model in attempts:
-        if label in _DEAD_LABELS:
-            continue
+    for label, prov, model in healthy:
         left = _ai_time_left()
         if left <= 5:
             logging.warning("⏱️ AI का समय-बजट ख़त्म — आगे कोशिश नहीं।")
@@ -492,25 +497,30 @@ def _g4f_candidates(prompt):
         try:
             content = _call_with_timeout(_run, min(AI_CALL_TIMEOUT, left))
         except Exception as e:
-            logging.warning(f"⚠️ g4f {label} fail: {str(e)[:150]}")
+            _STRIKES[label] = _STRIKES.get(label, 0) + 1
+            logging.warning(f"⚠️ g4f {label} fail: {type(e).__name__} {str(e)[:150]}")
             if "402" in str(e):
                 _DEAD_LABELS.add(label)
                 logging.warning(f"🚫 {label} में credits नहीं — इस run में दोबारा नहीं आज़माऊँगा।")
             continue
         if content and len(content.strip()) > 10:
             logging.info(f"🤖 g4f {label} से जवाब मिला")
-            yield _strip_fences(content)
+            yield label, _strip_fences(content)
+        else:
+            _STRIKES[label] = _STRIKES.get(label, 0) + 1
 
 
 def get_ai_response(prompt, validate=None, rounds=None):
     """मुफ़्त g4f providers बारी-बारी से; validate(text) -> (ok, reason) पास न हो तो अगला।"""
     total_rounds = rounds or AI_ROUNDS
     for rnd in range(1, total_rounds + 1):
-        for text in _g4f_candidates(prompt):
+        for label, text in _g4f_candidates(prompt):
             ok, reason = validate(text) if validate else (True, "")
             if ok:
+                _STRIKES.pop(label, None)
                 return text
-            logging.warning(f"⚠️ AI जवाब रिजेक्ट: {reason}")
+            _STRIKES[label] = _STRIKES.get(label, 0) + 1
+            logging.warning(f"⚠️ AI जवाब रिजेक्ट ({label}): {reason} | जवाब: {' '.join(text.split())[:120]!r}")
         if rnd < total_rounds:
             if _ai_time_left() <= 25:
                 break
@@ -705,7 +715,7 @@ def generate_seo_content_hinglish(news_data):
     Headline: {title}
     Reference Material: {content}
     """
-            raw = get_ai_response(sec_prompt, validate=_section_validator, rounds=2)
+            raw = get_ai_response(sec_prompt, validate=_section_validator, rounds=4)
             if raw:
                 html_part = _clean_body(raw)
                 parts.append(html_part)
