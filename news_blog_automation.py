@@ -7,6 +7,7 @@ import os
 import re
 import sys
 import time
+from html import escape
 import xml.etree.ElementTree as ET
 import requests
 import urllib3
@@ -70,7 +71,7 @@ G4F_AUTO_MODELS = [m.strip() for m in os.getenv("G4F_AUTO_MODELS", "gpt-4o-mini,
 AI_ROUNDS = int(os.getenv("AI_ROUNDS", "3"))          # पूरी list कितनी बार घूमे
 AI_CALL_TIMEOUT = int(os.getenv("AI_CALL_TIMEOUT", "90"))   # एक call का max समय (सेकंड); सफल calls 20-70s लेती हैं
 META_BUDGET_SEC = int(os.getenv("META_BUDGET_SEC", "120"))  # मेटा/सारांश के लिए कुल समय — fail हो तो title-fallback चलता है
-BODY_BUDGET_SEC = int(os.getenv("BODY_BUDGET_SEC", "900"))  # पूरे लेख के लिए कुल समय; इसके बाद साफ़ error, 30 मिनट तक लटकना नहीं
+BODY_BUDGET_SEC = int(os.getenv("BODY_BUDGET_SEC", "600"))  # पूरे लेख के लिए कुल समय; इसके बाद संक्षिप्त खबर publish होती है
 _AI_DEADLINE = 0.0
 _DEAD_LABELS = set()   # जो provider/model इस run में 402 (credits ख़त्म) दे चुका, उसे दोबारा नहीं आज़माना
 _STRIKES = {}          # label -> लगातार कितनी बार fail/बेकार जवाब
@@ -608,8 +609,22 @@ def parse_ai_output(text):
 
 
 
+def build_brief(title, content, source_url, ai_parts):
+    """AI पूरा लेख न बना पाए तब भी खबर छपे: AI के बने हिस्से + स्रोत का छोटा उद्धरण और लिंक।
+    पूरा स्रोत कभी कॉपी नहीं होता (अधिकतम 2 वाक्य / 45 शब्द)।"""
+    sentences = [x.strip() for x in re.split(r"(?<=[।?!])\s+|(?<=\.)\s+", content.strip()) if x.strip()]
+    words = " ".join(sentences[:2]).split()
+    quote = " ".join(words[:45]) + ("…" if len(words) > 45 else "")
+    link = f'<a href="{escape(source_url)}" target="_blank" rel="nofollow noopener">पूरी खबर मूल स्रोत पर पढ़ें</a>'
+    return "\n".join([
+        f"<h2>खबर संक्षेप में</h2><p>{escape(title)}</p>",
+        *ai_parts,
+        f"<h2>स्रोत से</h2><blockquote><p>{escape(quote)}</p></blockquote><p>{link}</p>",
+    ])
+
+
 def generate_seo_content_hinglish(news_data):
-    title = news_data["title"]
+    title = re.sub(r"\s+[-|–]\s+[A-Za-z0-9][^\u0900-\u097F]*$", "", news_data["title"]).strip() or news_data["title"]
     content = news_data["content"]
     source_url = news_data["source_url"]
 
@@ -733,21 +748,19 @@ def generate_seo_content_hinglish(news_data):
         logging.info(f"📝 लेख: {len(parts)}/{len(SECTIONS)} हिस्से, {words} शब्द, स्रोत से मिलान {overlap:.0%}")
         if len(parts) >= 3 and words >= 200 and overlap <= MAX_COPY_OVERLAP:
             return body
-        return ""
+        logging.warning("📰 पूरा AI लेख नहीं बना — संक्षिप्त खबर (स्रोत उद्धरण + लिंक) publish होगी।")
+        return build_brief(title, content, source_url, parts if overlap <= MAX_COPY_OVERLAP else [])
 
     _start_ai_budget(META_BUDGET_SEC)
     meta_raw = get_ai_response(prompt, validate=_validate_meta)
     if not meta_raw:
         logging.warning("⚠️ मेटा नहीं बना; title-आधारित fallback मेटा इस्तेमाल होगा।")
     body_raw = _generate_body()
-    if not body_raw:
-        # स्रोत का text वैसे का वैसा कभी publish न हो — copy content से SEO और copyright दोनों का नुकसान है
-        raise RuntimeError("AI से मौलिक article नहीं बन पाया (सभी g4f providers fail या कॉपी ज़्यादा) — खबर publish नहीं की गई।")
     raw_response = meta_raw or ""
 
     # Structured fallback (agar AI ka JSON kharab ya adhura ho)
     cat_fallback = fallback_category_detection(f"{title} {content}")
-    fallback_slug = re.sub(r"[^\w\s-]", "", title.lower()).strip().replace(" ", "-")[:50]
+    fallback_slug = re.sub(r"[^\w\s-]", "", news_data["title"].lower()).strip().replace(" ", "-")[:50]
     fallback_data = {
         "seo_title": title[:65],
         "meta_description": f"{title[:140]}... पूरा विवरण पढ़ें।",
